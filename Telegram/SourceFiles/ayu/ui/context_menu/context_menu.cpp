@@ -309,6 +309,16 @@ void AddAyuGramActions(
 						Settings::AyuFiltersList::Id());
 				}, &st::menuIconAddToFolder);
 			}
+			if (showFilters && peerData->isBroadcast()) {
+				if (const auto next = FiltersController::reviewAd(peerData)) {
+					addAction(tr::ayu_ReviewAd(tr::now), [=] {
+						sessionController->showPeerHistory(
+							peerData,
+							Window::SectionShow::Way::Forward,
+							*next);
+					}, &st::menuIconCaptionShow);
+				}
+			}
 			const auto filteredToggleShown
 				= FiltersController::filteredMessagesShown(peerData);
 			if (filteredToggleShown) {
@@ -593,6 +603,18 @@ void AddHistoryAction(not_null<Ui::PopupMenu*> menu, HistoryItem *item) {
 
 void AddHideMessageAction(not_null<Ui::PopupMenu*> menu, HistoryItem *item) {
 	const auto &settings = AyuSettings::getInstance();
+	if (settings.filtersEnabled() && item->isRegular()
+		&& !item->out() && item->history()->peer->isBroadcast()) {
+		const auto owner = &item->history()->owner();
+		const auto id = item->fullId();
+		const auto rate = [=](bool ad) {
+			if (const auto current = owner->message(id)) {
+				FiltersController::rateAd(current, ad);
+			}
+		};
+		menu->addAction(tr::ayu_MarkAd(tr::now), [=] { rate(true); });
+		menu->addAction(tr::ayu_MarkNotAd(tr::now), [=] { rate(false); });
+	}
 	if (!needToShowItem(settings.showHideMessageInContextMenu())) {
 		return;
 	}

@@ -20,12 +20,140 @@
 #include "history/history_item_components.h"
 #include "unicode/regex.h"
 
+#include <QtCore/QCoreApplication>
+#include <QtCore/QCryptographicHash>
+#include <QtCore/QFile>
+#include <QtCore/QJsonDocument>
+#include <QtCore/QJsonObject>
+#include <QtCore/QProcess>
+#include <QtCore/QThread>
+#include <QtCore/QTimer>
+#include <map>
 #include <memory>
 #include <unordered_set>
 
 namespace FiltersController {
 
 std::unordered_set<long long> showingFilteredMessages;
+
+namespace {
+
+struct Prediction {
+	QByteArray digest;
+	double score = -1.;
+	QString pending;
+};
+
+class AdFilter final : public QObject {
+public:
+	AdFilter() : QObject(QCoreApplication::instance()) {
+		const auto root = QCoreApplication::applicationDirPath();
+		const auto script = root + u"/ad_filter.py"_q;
+		if (!QFile::exists(script)) {
+			return;
+		}
+		_refresh.setSingleShot(true);
+		connect(&_refresh, &QTimer::timeout, this, [] {
+			FiltersCacheController::fireUpdate();
+		});
+		connect(&_worker, &QProcess::readyReadStandardOutput, this, [this] {
+			while (_worker.canReadLine()) {
+				const auto result = QJsonDocument::fromJson(_worker.readLine()).object();
+				const auto id = result.value("id").toString();
+				if (!_requests.contains(id)) {
+					continue;
+				}
+				const auto key = _requests.take(id);
+				auto &entry = _entries[key];
+				if (entry.pending != id) {
+					continue;
+				}
+				entry.score = result.value("score").toDouble(0.5);
+				if (entry.score >= 0.90 && !_refresh.isActive()) {
+					_refresh.start(350);
+				}
+			}
+		});
+		connect(&_worker, &QProcess::errorOccurred, this, [this] {
+			LOG(("AyuGram: local ad classifier unavailable"));
+			_entries.clear();
+			_refresh.start(0);
+		});
+		_worker.start(root + u"/venv/Scripts/python.exe"_q, { u"-I"_q, script });
+	}
+
+	bool classify(not_null<HistoryItem*> item, std::optional<bool> rating = {}) {
+		if (_worker.state() == QProcess::NotRunning
+			|| !item->isRegular()
+			|| !item->history()->peer->isBroadcast()) {
+			return false;
+		}
+		const auto group = item->history()->owner().groups().find(item);
+		const auto text = FilterUtils::ExtractAllText(item, group);
+		if (text.startsWith(u"\n<type>"_q)) {
+			return false;
+		}
+		const auto key = item->fullId();
+		const auto digest = QCryptographicHash::hash(
+			text.toUtf8(),
+			QCryptographicHash::Sha256);
+		if (rating.has_value()) {
+			_entries.clear();
+			_requests.clear();
+			_refresh.start(0);
+		}
+		auto &entry = _entries[key];
+		if (entry.digest != digest) {
+			const auto id = QString::number(++_serial);
+			entry = { digest, -1., id };
+			_requests.insert(id, key);
+			auto request = QJsonObject{ { "id", id }, { "text", text } };
+			if (rating.has_value()) {
+				request.insert("ad", *rating);
+			}
+			_worker.write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
+		}
+		return entry.score >= 0.90;
+	}
+
+	std::optional<MsgId> find(PeerId peer, bool hidden) const {
+		auto best = std::optional<MsgId>();
+		auto distance = 1.;
+		for (const auto &[key, entry] : _entries) {
+			if (key.peer != peer || entry.score < 0.15) {
+				continue;
+			}
+			if (hidden == (entry.score >= 0.90)
+				&& std::abs(entry.score - 0.5) < distance) {
+				best = key.msg;
+				distance = std::abs(entry.score - 0.5);
+			}
+		}
+		return best;
+	}
+
+private:
+	QTimer _refresh;
+	QProcess _worker;
+	std::map<FullMsgId, Prediction> _entries;
+	QHash<QString, FullMsgId> _requests;
+	int _serial = 0;
+};
+
+AdFilter &adFilter() {
+	static const auto instance = new AdFilter();
+	return *instance;
+}
+
+} // namespace
+
+std::optional<MsgId> reviewAd(not_null<PeerData*> peer) {
+	return adFilter().find(peer->id, false);
+}
+
+void rateAd(not_null<HistoryItem*> item, bool ad) {
+	adFilter().classify(item, ad);
+}
 
 bool filterBlocked(const not_null<HistoryItem*> item) {
 	if (item->from() != item->history()->peer) {
@@ -169,6 +297,12 @@ bool filtered(const not_null<HistoryItem*> item) {
 		return false;
 	}
 
+	if (item->history()->peer->isBroadcast()
+		&& QThread::currentThread() == QCoreApplication::instance()->thread()
+		&& adFilter().classify(item)) {
+		return true;
+	}
+
 	const auto cached = FiltersCacheController::isFiltered(item);
 	if (cached) {
 		return *cached;
@@ -192,6 +326,7 @@ bool filtered(const not_null<HistoryItem*> item) {
 
 std::optional<bool> filteredMessagesShown(not_null<PeerData*> peer) {
 	if (!showingFilteredMessages.contains(peer->id.value)
+		&& !adFilter().find(peer->id, true)
 		&& !FiltersCacheController::hasFilteredMessages(peer)) {
 		return std::nullopt;
 	}

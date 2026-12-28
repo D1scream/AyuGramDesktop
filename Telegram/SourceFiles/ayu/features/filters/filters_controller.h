@@ -7,6 +7,7 @@
 #pragma once
 
 #include "unicode/regex.h"
+#include "data/data_msg_id.h"
 
 #include <memory>
 #include <optional>
@@ -15,6 +16,8 @@
 
 namespace FiltersController {
 
+std::optional<MsgId> reviewAd(not_null<PeerData*> peer);
+void rateAd(not_null<HistoryItem*> item, bool ad);
 bool isEnabled(not_null<PeerData*> peer);
 bool isBlocked(not_null<HistoryItem*> item);
 bool isBlocked(not_null<PeerData*> peer);
